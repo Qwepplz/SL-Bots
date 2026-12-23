@@ -8,7 +8,9 @@ import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 
 from .candidates import enumerate_candidates, write_input_cases
-from .contract import local, read, save
+from .contract import read, save
+from .extract import cached_events
+from .manifest import verified_split
 from .labels import label_group
 from .observations import SCHEMA, observe
 
@@ -34,19 +36,21 @@ def sample_frames(path, graph):
                 players[p["entity_id"]] = dict(
                     team=p["team"], actor_id=p["entity_id"], zone=places.get(p["last_place_name"], ""),
                     health=p["health"], armor=p["armor"], money=p["money"], kit=p["has_defuse_kit"],
+                    moving=sum(v*v for v in p["velocity"][:2]) > 40**2,
                     pos=p["position"], scoped=p["is_scoped"], inventory=weapons,
                     c4_busy=p["is_defusing"] or p["is_planting"])
             yield batch.column(0)[j].as_py(), now, players
 
 
-def snapshots(root, sha, graph):
-    events = [json.loads(line) for line in (root / (sha + ".jsonl")).read_text().splitlines()]
+def snapshots(arrow, events, graph):
     cursor = segment = 0
     live, warmup = False, True
     freeze = planted = None
+    contacts = {}
+    places = {p: z for z, names in graph["zones"].items() for p in names}
     points = np.array(list(graph["points"].values()), dtype=np.float32)
     ids = list(graph["points"])
-    for tick, now, players in sample_frames(root / (sha + ".arrow"), graph):
+    for tick, now, players in sample_frames(arrow, graph):
         while cursor < len(events) and events[cursor]["time_s"] <= now:
             e = events[cursor]
             cursor += 1
@@ -56,18 +60,22 @@ def snapshots(root, sha, graph):
             elif e["kind"] == "freeze_end" and not warmup:
                 freeze, live = e["time_s"], True
                 segment += 1
+                contacts.clear()
+            elif live and e["kind"] == "contact" and e["place"] in places:
+                contacts[e["team"]] = (e["time_s"], places[e["place"]])
             elif e["kind"] in ("pause", "round_end", "switch", "restore"):
                 live = False
             elif e["kind"] == "plant":
                 planted = e["time_s"]
-        if not live:
+        if not live or planted is not None:
             continue
         elapsed = now - freeze
-        remaining = (40 - (now - planted)) if planted else 115 - elapsed
+        remaining = 115 - elapsed
         if remaining <= 0:
             continue
         for side in (2, 3):
             allies = [p for p in players.values() if p["team"] == side and p["zone"]]
+            allies.sort(key=lambda a: a["actor_id"])
             if not allies:
                 continue
             pos = np.array([p["pos"] for p in allies])
@@ -80,19 +88,21 @@ def snapshots(root, sha, graph):
                 group.append(dict(actor_id=-side, team=side, area=leader["area"], zone=zone))
             for p in group:
                 yield dict(p, mode="team" if p["actor_id"] < 0 else "personal", tick=tick,
-                           eligible=True, elapsed=elapsed, time_left=remaining, time_s=now,
+                           eligible=True, contact=contacts.get(side), elapsed=elapsed, time_left=remaining, time_s=now,
                            allies=[{"zone": a["zone"]} for a in allies if p is not a],
                            segment=segment, round_uid=uid, planted=bool(planted))
 
 
-def groups(root, sha, graph, utilities):
+def groups(arrow, event_path, sha, graph, utilities):
     releases = defaultdict(list)
-    with (root / (sha + ".jsonl")).open() as source:
-        for line in source:
-            e = json.loads(line)
-            if e["kind"] == "release":
-                releases[e["round_uid"], e.get("actor_id")].append(e)
-    for _, frames in groupby(snapshots(root, sha, graph), key=lambda r: r["segment"]):
+    with event_path.open(encoding="utf8") as source:
+        events = [json.loads(line) for line in source]
+    for e in events:
+        if e["match_sha"] != sha:
+            raise ValueError("different source")
+        if e["kind"] == "release":
+            releases[e["round_uid"], e.get("actor_id")].append(e)
+    for _, frames in groupby(snapshots(arrow, events, graph), key=lambda r: r["segment"]):
         actors = defaultdict(list)
         for frame in frames:
             actors[frame["actor_id"]].append(frame)
@@ -110,6 +120,7 @@ def groups(root, sha, graph, utilities):
                         break
                     prev = nxt["time_s"]
                     future.append(dict(kind="position", zone=nxt["zone"], dt=dt,
+                                       zones=[a["zone"] for a in nxt["allies"]],
                                        supported=any(a["zone"] == nxt["zone"] for a in nxt["allies"])))
                 for event in releases[row["round_uid"], actor]:
                     if row["time_s"] < event["time_s"] <= prev:
@@ -129,10 +140,9 @@ def groups(root, sha, graph, utilities):
 def dataset(run):
     derived = run / "derived"
     baseline = read(run / "inputs/baseline.json")
-    events_root = local(baseline["events_root"]) if baseline.get("events_root") else derived / "events"
     graph = read(derived / "map.json")
     utilities = read(derived / "utility.json")
-    split = read(run / "inputs/split.json")
+    split = verified_split(run, baseline)
     coverage, cases = {}, []
     weights, moments = Counter(), defaultdict(lambda: np.zeros(3))
     for partition in ("train", "validation", "test"):
@@ -145,7 +155,8 @@ def dataset(run):
             counts, batch = Counter(), []
             writer = None
             try:
-                for state, group, row in groups(events_root, sha, graph, utilities):
+                files = cached_events(run, baseline, sha)
+                for state, group, row in groups(*files, sha, graph, utilities):
                     counts[row["mode"] + "/" + row["reason"]] += 1
                     if row["throw"]:
                         counts["throw/" + row["throw"]] += 1

@@ -9,20 +9,16 @@ import torch
 import yaml
 
 from .contract import CONFIG, digest, read, save
+from .manifest import verified_split
 from .map_index import sha
 from .model import Ranker, marginal_loss
 from .observations import SCHEMA
 
 
 def checked_partitions(run, expected):
-    manifest = read(run / "inputs/split.json")
-    parts = [manifest[k] for k in ("train", "validation", "test")]
-    if digest(parts) != expected or manifest["sha"] != expected or not all(parts):
+    manifest = verified_split(run)
+    if manifest["sha"] != expected or not all(manifest[k] for k in ("train", "validation", "test")):
         raise ValueError("split identity mismatch")
-    for field in ("match_group", "match_sha"):
-        ids = [row[field] for part in parts for row in part]
-        if len(set(ids)) != len(ids):
-            raise ValueError("overlapping split")
     return manifest
 
 

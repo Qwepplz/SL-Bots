@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Probe','Plugin','Package','VerifyOverlay')][string]$Target,
+    [Parameter(Mandatory)][ValidateSet('Probe','Plugin','TrainPlugin','SquadTrain','Package','VerifyOverlay')][string]$Target,
     [Parameter(Mandatory)][string]$RunRoot
 )
 
@@ -134,6 +134,14 @@ if ($Target -eq 'Probe') {
 $includes += "$tools/include"
 $flags = $includes | ForEach-Object { '-i' + (Resolve-Path -LiteralPath $_).Path }
 $output = "$run/checks/" + [IO.Path]::GetFileNameWithoutExtension($source) + '.smx'
+if ($Target -eq 'TrainPlugin') {
+    $flags += 'MD_TRAIN=1'
+    $output = "$run/checks/bot_stuff_train.smx"
+}
+if ($Target -eq 'SquadTrain') {
+    $flags += 'MD_TRAIN=1','MD_SQUAD=1'
+    $output = "$run/checks/bot_stuff_v2_train.smx"
+}
 $report = & $compiler -E -h @flags "-o$output" $source
 $report | Set-Content -LiteralPath "$run/checks/$Target-build.txt" -Encoding utf8
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $output)) {

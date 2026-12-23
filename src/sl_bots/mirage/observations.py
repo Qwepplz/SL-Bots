@@ -28,6 +28,16 @@ def encode(values, names):
     return result
 
 
+def lane(zone):
+    if zone in ("A", "ramp", "palace", "stairs"):
+        return "a"
+    if zone in ("B", "apps", "market"):
+        return "b"
+    if zone in ("mid", "under", "short", "connector", "window"):
+        return "mid"
+    return ""
+
+
 def observe(history, observer, at_tick):
     own = max((r for r in history if r["tick"] <= at_tick and r["actor_id"] == observer),
               key=lambda r: r["tick"], default=None)
@@ -51,6 +61,15 @@ def observe(history, observer, at_tick):
             values[k] = k in inv
     if values["clock_known"]:
         values["early" if own.get("elapsed", 0) < 30 else "middle" if own.get("elapsed", 0) < 75 else "late"] = 1
+    contact = own.get("contact")
+    if contact:
+        when, zone = contact
+        age = own["time_s"] - when
+        if 0 <= age < 5 and lane(zone):
+            values["pressure_" + lane(zone)] = True
+            values["pressure_fresh"] = 1 - age / 5
     for ally in allies:
+        region = "lane_" + lane(ally["zone"])
+        values[region] = values.get(region, 0) + 0.2
         values["at_" + ally["zone"].lower()] = 1
     return State96(own, encode(values, SCHEMA.state_fields))

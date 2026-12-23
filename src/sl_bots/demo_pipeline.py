@@ -258,6 +258,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def demo_match_group(header: DemoHeaderV1) -> str:
+    fields = [header.server_name, header.map_name, header.playback_ticks,
+              header.playback_frames, header.playback_time_s]
+    return sha256(json.dumps(fields, allow_nan=False).encode()).hexdigest()
+
+
+def revoked_demo(match_sha: str, match_group: str) -> bool:
+    return (
+        match_sha == "685a3d72ba3c085c72734ffbf28265d4d4a9568369edf7d78d749629d95dcca6"
+        or match_group == "663b757ba688459099222e2b5307d25084192df5e5b9210d89c84770dc6a2b71"
+    )
+
+
 def discover_demo_headers(input_root: str | Path) -> tuple[DemoCorpusEntryV1, ...]:
     root = Path(input_root).resolve()
     if not root.is_dir():
@@ -297,6 +310,9 @@ def ingest_demo(
     header = read_demo_header(source)
     if header.map_name != "de_mirage":
         raise ValueError("only de_mirage is supported")
+    source_hash = _sha256(source)
+    if revoked_demo(source_hash, demo_match_group(header)):
+        raise ValueError("revoked demo")
     root = Path(data_root).resolve()
     source_demo_folder = source.parent.name
     output = root / "raw" / source_demo_folder / f"{source.stem}.arrow"
@@ -339,7 +355,7 @@ def ingest_demo(
         name=source.stem,
         purpose=effective_purpose,
         artifact_type="raw_tick_arrow",
-        source_sha256=_sha256(source),
+        source_sha256=source_hash,
         parser_version=PARSER_VERSION,
         projection_version=RAW_SCHEMA_VERSION,
         metadata={

@@ -11,6 +11,34 @@ class Target:
     reason: str
 
 
+def team_target(snapshot, movement, candidates):
+    from .observations import lane
+
+    counts = {"a": 0, "b": 0, "mid": 0}
+    for frame in movement:
+        for zone in frame["zones"]:
+            region = lane(zone)
+            if region:
+                counts[region] += 1
+    a, b, mid = counts.values()
+    total = a + b + mid
+    if not total:
+        return None
+    if mid >= max(a, b) and mid * 2 >= total:
+        return "mid:mid"
+    if max(a, b) * 2 < total or abs(a - b) * 5 < total:
+        return "spread"
+    site = "A" if a > b else "B"
+    if snapshot["team"] == 3:
+        return "defend:" + site
+    rotate = "rotate:" + site
+    other = "B" if site == "A" else "A"
+    switch = any(p["zone"] == other for p in snapshot["allies"])
+    if rotate in candidates.keys and (switch or mid * 5 >= total):
+        return rotate
+    return "attack:" + site
+
+
 def label_group(snapshot, candidates, future_events):
     legal = candidates.legal.copy()
     positives = np.zeros_like(legal)
@@ -36,6 +64,13 @@ def label_group(snapshot, candidates, future_events):
             complete = dt >= horizon - 0.51
     if not movement:
         return Target(positives, legal, 0, "truncated")
+    if team:
+        key = team_target(snapshot, movement, candidates)
+        for i, candidate in enumerate(candidates.keys):
+            positives[i] = legal[i] and candidate == key
+        if not positives.any():
+            return Target(positives, legal, 0, "uncovered_or_pruned")
+        return Target(positives, legal, 0.8 if complete else 0.4, "movement")
     last = movement[-1]
     zone = last["zone"]
     utility = np.array([ref["intent"] == "utility" for ref in candidates.refs], dtype=bool)

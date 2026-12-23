@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from .contract import local, read, save
+from .manifest import verified_split
 from .map_index import load_map, sha
 
 
@@ -73,7 +74,7 @@ def index(run, baseline):
     if not rows:
         raise ValueError("empty catalogs")
     graph = load_map(baseline)
-    training = {m["match_sha"] for m in read(run / "inputs/split.json")["train"]}
+    training = {m["match_sha"] for m in verified_split(run, baseline)["train"]}
     path = run / "inputs/calibration.json"
     evidence = read(path) if path.exists() else {}
     idx = index_catalog(rows, graph, training, evidence)

@@ -42,33 +42,35 @@ def enumerate_candidates(state, map_index, utility_index):
         else:
             buckets[intent].append(item)
 
-    if not d.get("eligible") or any(d.get(k) for k in ("combat", "c4_busy", "playback", "paused")):
+    if not d.get("eligible") or d.get("planted") or any(d.get(k) for k in ("combat", "c4_busy", "playback", "paused")):
         rejected["ineligible"] += 1
     else:
         inventory = d.get("inventory") or []
         remaining = d.get("time_left") or 0
         occupied = {ally["zone"] for ally in d.get("allies", [])}
         team = d.get("mode") == "team"
-        add("release")
+        add("spread" if team else "release")
+        pivot = bool(occupied & {"mid", "short", "connector", "under"})
         for zone, costs in map_index.get("eta", {}).items():
+            if zone in ("t", "ct") or (team and zone not in ("A", "B", "mid")):
+                continue
             eta = costs.get(d.get("area"))
             if eta is None or eta > remaining or zone in d.get("blocked", ()):
                 rejected["unreachable_or_late"] += 1
                 continue
-            if d.get("planted") and d["team"] == 3:
-                intent = "retake"
-            elif zone == "mid":
+            if zone == "mid":
                 intent = "mid"
             elif zone in ("A", "B"):
                 intent = "attack" if d["team"] == 2 else "defend"
             else:
-                intent = "spread" if team else "hold"
+                intent = "hold"
             add(intent, zone, eta)
             if zone in occupied and not team:
                 add("support", zone, eta)
-            if zone in ("A", "B") and zone != d.get("zone"):
+            if zone in ("A", "B") and zone != d.get("zone") and (
+                    not team or (d["team"] == 2 and (pivot or ({"A", "B"} - {zone}) & occupied))):
                 add("rotate", zone, eta)
-        if not team and not d.get("scoped") and not (d.get("planted") and d["team"] == 2):
+        if not team and not d.get("scoped"):
             for effect, records in utility_index.items():
                 choices = []
                 for row in records:

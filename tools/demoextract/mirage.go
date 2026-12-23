@@ -145,6 +145,11 @@ func (s *eventSink) register(p demo.Parser) {
 	p.RegisterEventHandler(func(e events.RoundFreezetimeEnd) { emit("freeze_end", nil, nil) })
 	p.RegisterEventHandler(func(e events.RoundEnd) { emit("round_end", nil, map[string]any{"winner": int(e.Winner)}) })
 	p.RegisterEventHandler(func(e events.TeamSideSwitch) { emit("switch", nil, nil) })
+	p.RegisterEventHandler(func(e events.PlayerHurt) {
+		if e.Player != nil && e.Attacker != nil && e.Player.Team != e.Attacker.Team && e.HealthDamage > 0 {
+			emit("contact", e.Player, map[string]any{"place": e.Player.LastPlaceName()})
+		}
+	})
 	p.RegisterEventHandler(func(e events.Kill) { emit("death", e.Victim, nil) })
 	p.RegisterEventHandler(func(e events.BombPlanted) { emit("plant", e.Player, map[string]any{"site": string(e.Site)}) })
 	p.RegisterEventHandler(func(e events.BombDefuseStart) { emit("defuse_start", e.Player, nil) })

@@ -125,8 +125,15 @@ static bool Coordination()
         || MD_Advance(0, 0, false, false, false, false) != -1
         || MD_Advance(1, 11, true, false, true, false) != 1
         || MD_Advance(0, 3, false, false, false, true) != 0) return false;
+    if (MD_PairGoal(0, 2, true, false, 0) != 2
+        || MD_PairGoal(0, 2, true, false, 512) != 0
+        || MD_PairGoal(1, 11, true, true, 0) != 1
+        || MD_PairGoal(1, 1, false, true, 0) != -1
+        || MD_PairGoal(0, 13, false, false, 0) != 0
+        || MD_PairGoal(1, 1, true, false, 0) != 1) return false;
     return MD_RepeatMove(128, 240.0, 0.0) && MD_RepeatMove(380, 240.0, 150.0)
-        && !MD_RepeatMove(380, 240.0, 0.0) && !MD_RepeatMove(380, 240.0, -150.0);
+        && !MD_RepeatMove(380, 240.0, 0.0) && !MD_RepeatMove(380, 240.0, -150.0)
+        && MD_RepeatMove(380, 240.0, 0.0, true) && !MD_RepeatMove(768, 240.0, 0.0, true);
 }
 
 public Action Probe(int args)

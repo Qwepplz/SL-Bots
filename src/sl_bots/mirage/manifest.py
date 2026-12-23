@@ -1,8 +1,9 @@
 import re
 from dataclasses import asdict, dataclass
 
-from ..demo_pipeline import discover_demo_headers
-from .contract import digest, local, save
+from ..demo_pipeline import demo_match_group, discover_demo_headers, revoked_demo
+from .contract import digest, local, read, save
+from .map_index import sha
 
 
 @dataclass(frozen=True, order=True)
@@ -25,15 +26,54 @@ class SplitManifest:
     sha: str
 
 
+def match_keys(m):
+    return {("hash", m.match_sha), ("folder", m.source_demo_folder), ("game", m.match_group)}
+
+
+def read_split(run):
+    split = read(run / "inputs/split.json")
+    parts = [split[name] for name in ("train", "validation", "test")]
+    if digest(parts) != split["sha"]:
+        raise ValueError("split identity mismatch")
+    for part in parts:
+        for row in part:
+            if revoked_demo(row["match_sha"], row["match_group"]):
+                raise ValueError(f"revoked demo: {row['match_sha']}")
+    for field in ("match_group", "match_sha"):
+        ids = [row[field] for part in parts for row in part]
+        if len(set(ids)) != len(ids):
+            raise ValueError("overlapping split")
+    return split
+
+
+def verified_split(run, baseline=None):
+    if baseline is None:
+        baseline = read(run / "inputs/baseline.json")
+    if baseline["run_id"] != run.name or baseline["purpose"] != "test_only":
+        raise ValueError("run identity mismatch or invalidated run")
+    split = read_split(run)
+    root = local(baseline["demo_root"]).resolve()
+    for name in ("train", "validation", "test"):
+        for row in split[name]:
+            path = (root / row["path"]).resolve()
+            if (not path.is_relative_to(root) or path.suffix.lower() != ".dem"
+                    or not path.is_file() or sha(path) != row["match_sha"]):
+                raise ValueError(f"{name} demo missing or changed: {row['path']}")
+    return split
+
+
 def make_split(matches, previous=None):
     groups, exclusions = [], []
     for m in sorted(matches):
         if not re.fullmatch("[0-9a-f]{64}", m.match_sha):
             raise ValueError("full sha256 required")
+        if revoked_demo(m.match_sha, m.match_group):
+            exclusions.append((m, "revoked"))
+            continue
         if m.map_name != "de_mirage" or m.ticks <= 0 or m.duration <= 0:
             exclusions.append((m, "map_or_timebase"))
             continue
-        keys = {("hash", m.match_sha), ("folder", m.source_demo_folder), ("game", m.match_group)}
+        keys = match_keys(m)
         members = [m]
         for known, rows in groups.copy():
             if known & keys:
@@ -45,11 +85,13 @@ def make_split(matches, previous=None):
     if previous:
         for partition in ("train", "validation", "test"):
             for m in getattr(previous, partition):
-                pinned[m.match_sha] = partition
+                for key in match_keys(m):
+                    if pinned.setdefault(key, partition) != partition:
+                        raise ValueError("previous split overlaps")
     partitions = {"train": [], "validation": [], "test": []}
     pending = []
-    for _, members in sorted(groups, key=lambda pair: min(pair[1])):
-        assigned = {pinned[m.match_sha] for m in members if m.match_sha in pinned}
+    for keys, members in sorted(groups, key=lambda pair: min(pair[1])):
+        assigned = {pinned[key] for key in keys if key in pinned}
         if len(assigned) > 1:
             raise ValueError("previous split overlaps")
         first, *duplicates = sorted(members)
@@ -67,17 +109,21 @@ def make_split(matches, previous=None):
     return SplitManifest(*values, tuple(exclusions), digest([[asdict(m) for m in v] for v in values]))
 
 
-def generate(run, baseline):
+def generate(run, baseline, previous_run=None):
     root = local(baseline["demo_root"]).resolve()
     matches = []
     for entry in discover_demo_headers(root):
         header = entry.header
         path = entry.path.relative_to(root)
-        group = digest([header.server_name, header.map_name, header.playback_ticks,
-                        header.playback_frames, header.playback_time_s])
+        group = demo_match_group(header)
         matches.append(MatchRef(entry.sha256, path.parent.as_posix(), group, header.map_name,
                                 path.as_posix(), header.playback_ticks, header.playback_time_s))
-    split = make_split(matches)
+    prior = None
+    if previous_run:
+        old = read_split(previous_run)
+        parts = [old[name] for name in ("train", "validation", "test")]
+        prior = SplitManifest(*(tuple(MatchRef(**r) for r in p) for p in parts), (), old["sha"])
+    split = make_split(matches, prior)
     save(run / "inputs/split.json", asdict(split))
     for name in ("train", "validation", "test"):
         print(name, [(m.match_sha[:8], m.source_demo_folder) for m in getattr(split, name)])

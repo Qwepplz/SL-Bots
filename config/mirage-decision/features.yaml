@@ -1,8 +1,8 @@
-version: 1
+version: 2
 state:
   context: team_mode personal_mode t ct live planted early middle late elapsed time_left clock_known
   self: health armor kit bomb smoke fire flash he rifle sniper pistol alive_count self_known inventory_known money money_known
-  allies: at_a at_b at_mid at_short at_ct at_t at_market at_ramp at_palace at_apps near_a near_b carrying supporting entry holding rotating ally_count allies_known roles_known
+  allies: at_a at_b at_mid at_short at_ct at_t at_market at_ramp at_palace at_apps lane_a lane_b lane_mid pressure_a pressure_b pressure_mid pressure_fresh ally_count allies_known roles_known
   intel: seen heard shared enemy_a enemy_b enemy_mid enemy_short enemy_market enemy_age age_known enemy_count enemy_known seen_known heard_known shared_known enemy_fresh
   objective: bomb_dropped bomb_carried bomb_a bomb_b bomb_unknown defusing planting c4_busy combat playback paused eligible
   control: control_a control_b control_mid smoke_a smoke_b smoke_mid fire_a fire_b fire_mid control_known smoke_known fire_known
