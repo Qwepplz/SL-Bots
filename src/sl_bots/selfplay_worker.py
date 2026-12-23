@@ -321,3 +321,44 @@ def _duration_us(start_ns: int, end_ns: int) -> float:
 
 
 __all__ = ["MatchCompletionV1", "RolloutEnvelopeV1", "SelfPlayWorker"]
+
+def prepare_goal_rollout_v4(original,*,smoke=False):
+    """Reject mixed identities, pauses and inferred execution timing before V4 fitting."""
+    import torch
+    data=dict(vars(original)) if hasattr(original,"purpose") else dict(original)
+    if data.get("purpose")!="test_only" or data.get("stage") not in {"movement","decision"}:
+        raise ValueError("test_only V4 rollout stage required")
+    if not smoke and data.get("real_execution") is not True:
+        raise ValueError("formal fitting requires actual authorized execution evidence")
+    shape=data["rewards"].shape
+    if len(shape)!=2 or not all(shape): raise ValueError("time by Bot rollout required")
+    for key in ("behavior_log_prob","duration_ticks","source_ticks","execute_ticks","override_mask","terminated","truncated","reset_mask"):
+        value=data[key]
+        if value.shape!=shape or not torch.isfinite(value).all(): raise ValueError("rollout array alignment/finite mismatch")
+    if data["behavior_values"].shape!=(shape[0]+1,shape[1]) or not torch.isfinite(data["behavior_values"]).all():
+        raise ValueError("actual final bootstrap value required")
+    if (data["duration_ticks"]<=0).any() or ((data["terminated"])&(data["truncated"])).any():
+        raise ValueError("invalid interval or boundary")
+    age=data["execute_ticks"]-data["source_ticks"]
+    limit=48 if data["stage"]=="movement" else 129
+    if (age<1).any() or (age>=limit).any(): raise ValueError("unexecuted or expired behavior action")
+    identities=data["identities"]
+    if len(identities)!=shape[0] or any(len(row)!=shape[1] for row in identities):
+        raise ValueError("per-time per-Bot connection identities required")
+    for tick in range(shape[0]):
+        for bot in range(shape[1]):
+            identity=identities[tick][bot]
+            if len(identity)!=3 or any(type(x) is not int or x<=0 for x in identity):
+                raise ValueError("positive epoch/userid/life required")
+            if not tick: continue
+            stopped=bool(data["terminated"][tick-1,bot] or data["truncated"][tick-1,bot])
+            reset=bool(data["reset_mask"][tick,bot])
+            if identity!=identities[tick-1][bot] and not (stopped and reset):
+                raise ValueError("connection changed inside recurrent interval")
+            if stopped!=reset: raise ValueError("pause/terminal must cut and reset recurrent chain")
+            if not stopped:
+                gap=int(data["source_ticks"][tick,bot]-data["source_ticks"][tick-1,bot])
+                duration=int(data["execute_ticks"][tick,bot]-data["execute_ticks"][tick-1,bot])
+                if gap<2 or duration!=int(data["duration_ticks"][tick-1,bot]):
+                    raise ValueError("frequency or actual executed interval mismatch")
+    return data

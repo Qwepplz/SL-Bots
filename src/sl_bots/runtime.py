@@ -398,6 +398,11 @@ class _Win32SharedMemoryRingV1:
         self._mapping = self._create_mapping()
         self._address = self._map_view()
         self._initialize_or_validate(epoch)
+        self._data_event = self._kernel32.CreateEventW(None, False, False, self.name + "_data")
+        if not self._data_event:
+            error = ctypes.get_last_error()
+            self.close()
+            raise OSError(error, f"CreateEventW failed for {self.name}")
 
     def _configure_api(self) -> None:
         self._kernel32.CreateFileMappingW.argtypes = [
@@ -429,14 +434,12 @@ class _Win32SharedMemoryRingV1:
         self._kernel32.CloseHandle.restype = wintypes.BOOL
         self._kernel32.GetTickCount64.argtypes = []
         self._kernel32.GetTickCount64.restype = ctypes.c_ulonglong
-        self._sync = ctypes.WinDLL("api-ms-win-core-synch-l1-2-0.dll", use_last_error=True)
-        self._sync.WaitOnAddress.argtypes = [
-            wintypes.LPVOID,
-            wintypes.LPCVOID,
-            ctypes.c_size_t,
-            wintypes.DWORD,
-        ]
-        self._sync.WaitOnAddress.restype = wintypes.BOOL
+        self._kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        self._kernel32.CreateEventW.restype = wintypes.HANDLE
+        self._kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        self._kernel32.SetEvent.restype = wintypes.BOOL
+        self._kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self._kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
     def _create_mapping(self) -> Any:
         if self.open_existing:
@@ -563,6 +566,7 @@ class _Win32SharedMemoryRingV1:
         ctypes.memmove(self._slot_address(write_index), packet, self.packet_size)
         self._write_counter(16, write_index + 1)
         self._touch()
+        self._kernel32.SetEvent(self._data_event)
         return write_index
 
     def try_read(self) -> bytes | None:
@@ -585,18 +589,15 @@ class _Win32SharedMemoryRingV1:
         write_index = self._read_counter(16)
         if self._read_counter(24) < write_index:
             return True
-        compare = ctypes.c_longlong(write_index)
-        self._sync.WaitOnAddress(
-            ctypes.c_void_p(self._address + 16),
-            ctypes.byref(compare),
-            ctypes.sizeof(compare),
-            timeout_ms,
-        )
+        result = self._kernel32.WaitForSingleObject(self._data_event, timeout_ms)
+        if result == 0xFFFFFFFF:
+            raise OSError(ctypes.get_last_error(), "shared ring event wait failed")
         return not self.aborted and self._read_counter(24) < self._read_counter(16)
 
     def abort(self) -> None:
         ctypes.c_int32.from_address(self._address + 36).value = 1
         self._touch()
+        self._kernel32.SetEvent(self._data_event)
 
     def switch_epoch(self, epoch: int) -> None:
         if not 0 <= epoch < 1 << 32:
@@ -606,11 +607,16 @@ class _Win32SharedMemoryRingV1:
         ctypes.c_int32.from_address(self._address + 32).value = ctypes.c_int32(epoch).value
         ctypes.c_int32.from_address(self._address + 36).value = 0
         self._touch()
+        self._kernel32.SetEvent(self._data_event)
 
     def heartbeat(self) -> int:
         return self._read_counter(40)
 
     def close(self) -> None:
+        data_event = getattr(self, "_data_event", None)
+        if data_event:
+            self._kernel32.CloseHandle(data_event)
+            self._data_event = None
         address = getattr(self, "_address", None)
         mapping = getattr(self, "_mapping", None)
         if address:
@@ -2464,3 +2470,11 @@ class RuntimeService:
             if batch is None:
                 continue
             self.process_observation_batch(batch)
+
+
+def create_goal_runtime_v4(package_schema: str, **kwargs: Any) -> Any:
+    """Explicit v4 dispatch; V1/V3 transports and services keep their contract."""
+    if package_schema != "goal-control-package-v4":
+        raise ValueError("goal runtime requires an explicit complete v4 package")
+    from .goal_runtime import GoalRuntimeV4
+    return GoalRuntimeV4(**kwargs)

@@ -406,6 +406,10 @@ func capturePlayers(parser demoinfocs.Parser, roundNumber int) []map[string]any 
 }
 
 func parseDemo(input, output, purpose string) (common.DemoHeader, error) {
+	return parseWithEvents(input, output, purpose, "")
+}
+
+func parseWithEvents(input, output, purpose, sidecar string) (common.DemoHeader, error) {
 	if purpose != "test_only" && purpose != "production" {
 		return common.DemoHeader{}, errors.New("purpose must be test_only or production")
 	}
@@ -447,6 +451,14 @@ func parseDemo(input, output, purpose string) (common.DemoHeader, error) {
 	var sinkErr error
 	lastTick := -1
 	lastTime := -1.0
+	eventsOut, err := openEvents(sidecar, input)
+	if err != nil {
+		return common.DemoHeader{}, err
+	}
+	if eventsOut != nil {
+		defer eventsOut.file.Close()
+		eventsOut.register(parser)
+	}
 	registerEventHandlers(parser, &pending, &roundNumber)
 	parser.RegisterEventHandler(func(event events.FrameDone) {
 		if sinkErr != nil {
@@ -485,6 +497,9 @@ func parseDemo(input, output, purpose string) (common.DemoHeader, error) {
 	if err := parser.ParseToEnd(); err != nil && sinkErr == nil {
 		return common.DemoHeader{}, fmt.Errorf("parse demo: %w", err)
 	}
+	if eventsOut != nil && eventsOut.err != nil {
+		return common.DemoHeader{}, eventsOut.err
+	}
 	if sinkErr != nil {
 		return common.DemoHeader{}, sinkErr
 	}
@@ -515,11 +530,12 @@ func run() error {
 	input := flag.String("input", "", "Source 1 GOTV demo path")
 	output := flag.String("output", "", "Arrow IPC output path")
 	purpose := flag.String("purpose", "", "test_only or production")
+	sidecar := flag.String("mirage-events", "", "Mirage JSONL event path")
 	flag.Parse()
 	if *input == "" || *output == "" || *purpose == "" {
 		return errors.New("--input, --output and --purpose are required")
 	}
-	header, err := parseDemo(*input, *output, *purpose)
+	header, err := parseWithEvents(*input, *output, *purpose, *sidecar)
 	if err != nil {
 		return err
 	}

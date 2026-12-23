@@ -2,6 +2,7 @@
 #pragma newdecls required
 #include <sourcemod>
 #include <sdktools>
+#include <navmesh>
 native int Get5_GetGameState();
 bool g_Active;
 int g_Round;
@@ -29,9 +30,16 @@ void EnsureClientIdentity(int client) {
 public void OnClientPutInServer(int client) { ResetClientCounters(client); }
 public void OnClientDisconnect(int client) { ResetClientCounters(client); }
 File g_Teacher;
+File g_GoalTeacher;
+ConVar g_GoalCapture; bool g_PreviousCapture;
+native bool SLBotsGoal_ReadTelemetry(int client,int commandTick,int observation[128],int metadata[16],int executionRequest[32]);
 public Plugin myinfo = {name="SL-Bots temporary evaluation", author="SL-Bots", description="Read-only combat counters and teacher UserCmd capture", version="1.0"};
 public void OnPluginStart() {
     MarkNativeAsOptional("Get5_GetGameState");
+    MarkNativeAsOptional("SLBotsGoal_ReadTelemetry");
+    MarkNativeAsOptional("NavMesh_GetArea"); MarkNativeAsOptional("NavMesh_Exists");
+    RegServerCmd("sl_bots_goal_teacher_start",StartGoalTeacher);
+    RegServerCmd("sl_bots_goal_teacher_stop",StopGoalTeacher);
     HookEvent("round_start", RoundStart);
     HookEvent("round_freeze_end", FreezeEnd);
     HookEvent("round_end", RoundEnd);
@@ -47,7 +55,7 @@ public void OnMapStart() {
     g_Active=false; g_Round=0;
     for (int i=1;i<=MaxClients;i++) { ResetClientCounters(i); }
 }
-public void OnPluginEnd() { delete g_Teacher; }
+public void OnPluginEnd() { delete g_Teacher; CloseGoalTeacher(); }
 public void RoundStart(Event event,const char[] name,bool broadcast) { g_Active=false; g_Round++; }
 public void RoundEnd(Event event,const char[] name,bool broadcast) { g_Active=false; }
 public void FreezeEnd(Event event,const char[] name,bool broadcast) {
@@ -112,4 +120,57 @@ public Action AngleProbe(int args) {
         PrintToServer("{\"case\":%d,\"z\":%.2f,\"pitch\":%.5f,\"encoded_pitch\":%d}",i,vectors[i][2],angles[0],RoundToNearest(angles[0])>127?127:RoundToNearest(angles[0]));
     }
     return Plugin_Handled;
+}
+
+void CloseGoalTeacher() {
+    if (g_GoalTeacher!=null && g_GoalCapture!=null) g_GoalCapture.BoolValue=g_PreviousCapture;
+    delete g_GoalTeacher;
+}
+public Action StartGoalTeacher(int args) {
+    if (args!=1 || g_GoalTeacher!=null || GetFeatureStatus(FeatureType_Native,"SLBotsGoal_ReadTelemetry")!=FeatureStatus_Available ||
+        FloatAbs(GetTickInterval()-1.0/128.0)>0.000001) { PrintToServer("goal teacher start rejected"); return Plugin_Handled; }
+    char name[128],path[256]; GetCmdArg(1,name,sizeof(name));
+    if (!name[0]) return Plugin_Handled;
+    for (int i=0;name[i]!='\0';i++) if (!((name[i]>='a' && name[i]<='z') || (name[i]>='0' && name[i]<='9') || name[i]=='-' || name[i]=='_')) return Plugin_Handled;
+    Format(path,sizeof(path),"addons/sourcemod/logs/%s.csv",name);
+    if (FileExists(path)) { PrintToServer("goal teacher file already exists"); return Plugin_Handled; }
+    g_GoalCapture=FindConVar("sl_bots_goal_capture");
+    if (g_GoalCapture==null) return Plugin_Handled;
+    g_GoalTeacher=OpenFile(path,"w");
+    if (g_GoalTeacher==null) return Plugin_Handled;
+    g_PreviousCapture=g_GoalCapture.BoolValue; g_GoalCapture.BoolValue=true;
+    g_GoalTeacher.WriteLine("epoch,round,userid,life_id,generation,source_tick,install_tick,execute_tick,task_id,intent_install_tick,control_source,override_mask,duration_s,forward,side,up,yaw,pitch,buttons,weapon,subtype,task_status,utility_stage,operation_id,operation_result,observation_hex,execution_request_hex,actual_x,actual_y,actual_z,actual_nav_area,decision_source_tick,movement_source_tick,timeout_class");
+    PrintToServer("goal teacher capture started");
+    return Plugin_Handled;
+}
+public Action StopGoalTeacher(int args) { CloseGoalTeacher(); PrintToServer("goal teacher capture stopped"); return Plugin_Handled; }
+public void OnPlayerRunCmdPost(int client,int buttons,int impulse,const float vel[3],const float angles[3],int weapon,int subtype,int cmdnum,int tickcount,int seed,const int mouse[2]) {
+    if (!g_Active || g_GoalTeacher==null || !Bot(client) || !IsPlayerAlive(client)) return;
+    int observation[128],metadata[16],request[32],tick=GetGameTickCount();
+    if (!SLBotsGoal_ReadTelemetry(client,tick,observation,metadata,request)) return;
+    char hex[1025]; static const char digits[]="0123456789abcdef";
+    for (int i=0;i<512;i++) {
+        int byte=(observation[i/4]>>((i%4)*8))&255;
+        hex[i*2]=digits[byte>>4]; hex[i*2+1]=digits[byte&15];
+    }
+    hex[1024]='\0';
+    char requestHex[257];
+    for (int i=0;i<128;i++) {
+        int byte=(request[i/4]>>((i%4)*8))&255;
+        requestHex[i*2]=digits[byte>>4]; requestHex[i*2+1]=digits[byte&15];
+    }
+    requestHex[256]='\0';
+    // Post callback records the final command, including executor overrides.
+    int install=metadata[8]==2 ? tick : metadata[6];
+    float actual[3]; GetClientAbsOrigin(client,actual); int areaId=-1;
+    if (GetFeatureStatus(FeatureType_Native,"NavMesh_GetArea")==FeatureStatus_Available &&
+        GetFeatureStatus(FeatureType_Native,"NavMesh_Exists")==FeatureStatus_Available && NavMesh_Exists()) {
+        CNavArea area=NavMesh_GetArea(actual); if (view_as<int>(area)>=0) areaId=area.ID;
+    }
+    // Python joins graph reachability and sustained route progress; missing proof remains unknown.
+    g_GoalTeacher.WriteLine("%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.8f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.5f,%.5f,%.5f,%d,%d,%d,unknown",
+        metadata[0],g_Round,metadata[2],metadata[3],metadata[4],metadata[1],install,tick,metadata[5],metadata[10],
+        metadata[8],metadata[9],GetTickInterval(),vel[0],vel[1],vel[2],angles[1],angles[0],buttons,weapon,subtype,
+        metadata[11],metadata[12],metadata[13],metadata[14],hex,requestHex,
+        actual[0],actual[1],actual[2],areaId,metadata[8]==1 ? request[6] : -1,metadata[8]==1 ? request[7] : -1);
 }

@@ -1451,3 +1451,30 @@ class SelfPlayController:
             metadata=table_metadata,
         )
         pq.write_table(table, path, compression="zstd")
+
+@dataclass(frozen=True)
+class GoalRolloutV4:
+    """Original behavior and actual execution remain separate in V4 rollouts."""
+    purpose: str
+    stage: str
+    inputs: Mapping[str,Any]
+    sampled_action: Mapping[str,Any]
+    behavior_log_prob: Any
+    executed_action: Mapping[str,Any]
+    override_mask: Any
+    duration_ticks: Any
+    rewards: Any
+    behavior_values: Any
+    terminated: Any
+    truncated: Any
+    reset_mask: Any
+    critic_features: Any
+    identities: tuple
+    opponent_version: str
+    dependencies: Mapping[str,Any]
+    initial_hidden: Any = None
+    burn_in: int = 8
+    masks: Mapping[str,Any] = field(default_factory=dict)
+    source_ticks: Any = None
+    execute_ticks: Any = None
+    real_execution: bool = False

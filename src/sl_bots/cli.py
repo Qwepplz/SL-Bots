@@ -189,6 +189,37 @@ def _add_leaf(
         parser.add_argument("--epoch", type=int, default=1)
         parser.add_argument("--capacity", type=int, default=64)
         parser.add_argument("--max-bots", type=int, default=10)
+    elif command[0] == "goal":
+        parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2] / "config" / "goal_control.yaml")
+        parser.add_argument("--output", type=Path)
+        parser.add_argument("--dry-run", action="store_true")
+        if command[1] == "build-data":
+            parser.add_argument("--manifest", type=Path)
+        elif command[1] == "train":
+            parser.add_argument("--stage", choices=["movement-bc", "movement-ppo", "decision-bc", "decision-mappo"], required=True)
+            parser.add_argument("--seed", type=int, choices=[7, 17, 29], default=7)
+            parser.add_argument("--manifest", type=Path)
+            parser.add_argument("--nav-graph", type=Path)
+            parser.add_argument("--nav-graph-sha256")
+            parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+            parser.add_argument("--smoke-updates", type=int, default=0)
+        elif command[1] == "export":
+            parser.add_argument("--manifest", type=Path)
+        elif command[1] == "serve":
+            parser.add_argument("--decision-trace", type=Path)
+            parser.add_argument("--package", type=Path)
+            parser.add_argument("--ipc-name")
+            parser.add_argument("--epoch", type=int, default=1)
+            parser.add_argument("--capacity", type=int, default=64)
+            parser.add_argument("--max-ticks", type=int, default=0)
+        elif command[1] == "evaluate":
+            parser.add_argument("--suite", type=Path, required=True)
+            parser.add_argument("--reports", type=Path, nargs="+")
+            parser.add_argument("--component", choices=("full", "movement", "decision", "utility", "performance", "control", "numerics", "data"), default="full")
+        elif command[1] == "export-nav":
+            parser.add_argument("--input", type=Path)
+            parser.add_argument("--bsp", type=Path)
+            parser.add_argument("--nav", type=Path)
     elif command == ("evaluate", "movement-ablation"):
         parser.add_argument("--predictions", type=Path, required=True)
         parser.add_argument("--split-manifest", type=Path, required=True)
@@ -235,6 +266,11 @@ def build_parser() -> argparse.ArgumentParser:
     runtime = top.add_parser("runtime", help="在线推理运行时")
     runtime_sub = runtime.add_subparsers(dest="operation", required=True)
     _add_leaf(runtime_sub, ("runtime", "serve"))
+
+    goal = top.add_parser("goal", help="test_only 目标驱动控制")
+    goal_sub = goal.add_subparsers(dest="operation", required=True)
+    for operation in ("preflight", "export-nav", "build-data", "train", "export", "evaluate", "serve"):
+        _add_leaf(goal_sub, ("goal", operation))
 
     return parser
 
@@ -1133,6 +1169,58 @@ def _run_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_goal(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+    import hashlib
+    import importlib
+    import importlib.util
+    from .goal_contracts import load_goal_config
+    cfg = load_goal_config(args.config)
+    root = Path(args.data_root).resolve()
+    if root.is_relative_to(Path(__file__).resolve().parents[2]):
+        raise ValueError("goal artifacts must stay outside the repository")
+    cfg = replace(cfg, data_root=root, raw={**cfg.raw, "data_root": str(root)})
+    if args.output is not None and not args.output.resolve().is_relative_to(root):
+        raise ValueError("--output must stay under --data-root")
+    operation = args.command_path[1]
+    if operation == "serve" and args.decision_trace is not None:
+        if not args.decision_trace.resolve().is_relative_to(root):
+            raise ValueError("--decision-trace must stay under --data-root")
+        if args.output is not None and args.decision_trace.resolve()==args.output.resolve():
+            raise ValueError("decision trace and runtime report require different paths")
+    if operation == "preflight":
+        report = {"schema": "goal-control-preflight-v4", "purpose": cfg.purpose,
+                  "status": "configuration_valid", "live_validated": False,
+                  "config_sha256": hashlib.sha256(args.config.read_bytes()).hexdigest(),
+                  "server_hz": cfg.server_hz, "decision_hz": cfg.decision_hz,
+                  "movement_hz": cfg.movement_hz, "hard_min_ticks": cfg.hard_min_ticks}
+        if args.output is not None and not args.dry_run:
+            _write_json(args.output, report)
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        return 0
+    if operation == "serve" and args.package is None:
+        raise ValueError("--package is required; v4 cannot start without a qualified bundle")
+    if operation == "export-nav":
+        module, entry = "goal_navigation", "export_nav_cli"
+    elif operation == "build-data":
+        module, entry = "goal_dataset", "build_goal_data_cli"
+    elif operation == "train":
+        module, entry = "training_goal", "train_goal_cli"
+    elif operation == "export":
+        module, entry = "goal_export", "export_goal_cli"
+    elif operation == "evaluate":
+        module, entry = "goal_evaluation", "evaluate_goal_cli"
+    else:
+        module, entry = "goal_runtime", "serve_goal_cli"
+    qualified = f"sl_bots.{module}"
+    if importlib.util.find_spec(qualified) is None:
+        raise RuntimeError(f"goal {operation} is not implemented yet")
+    handler = getattr(importlib.import_module(qualified), entry, None)
+    if not callable(handler):
+        raise RuntimeError(f"goal {operation} is not implemented yet")
+    return int(handler(args, cfg))
+
+
 def _run_runtime(args: argparse.Namespace) -> int:
     from .runtime import RuntimeService, Win32SharedMemoryTransportV1
 
@@ -1152,6 +1240,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         command = tuple(args.command_path)
+        if command[0] == "goal":
+            return _run_goal(args)
         if command == ("demo", "ingest"):
             return _run_demo_ingest(args)
         if command == ("train", "bc"):

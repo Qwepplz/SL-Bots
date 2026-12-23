@@ -134,3 +134,34 @@ def human_metric_regression_fraction(
         denominator = max(abs(reference), 1e-9)
         result[name] = abs(value - reference) / denominator
     return result
+
+class GoalRewardLedgerV4:
+    """Frozen V4 rewards; event keys include epoch/userid/task or round identity."""
+    def __init__(self): self.seen=set()
+    def _once(self,kind,key):
+        token=(kind,key)
+        if token in self.seen: return False
+        self.seen.add(token); return True
+    def movement(self,key,distance,next_distance,duration_ticks,*,requires_move=True,blocked=False,
+                 changed=False,arrived=False,failed=False):
+        import math
+        if any(not math.isfinite(float(v)) or v<0 for v in (distance,next_distance,duration_ticks)) or duration_ticks<=0:
+            raise ValueError("finite positive duration and nonnegative distances required")
+        seconds=duration_ticks/128.
+        phi=lambda d:-min(d,4096.)/4096.
+        progress=0. if changed or not requires_move else .99**(duration_ticks/8)*phi(next_distance)-phi(distance)
+        reward=progress-(.01*seconds+.1*seconds*bool(blocked) if requires_move else 0.)
+        if arrived and self._once("arrival",key): reward+=1.
+        if failed and self._once("failure",key): reward-=1.
+        return reward
+
+    def decision(self,key,*,outcome=0,plant_event=None,defuse_event=None,friendly_damage=0.,
+                 illegal_event=None,confirmed_blocked_seconds=0.):
+        import math
+        if outcome not in {-1,0,1} or any(not math.isfinite(float(v)) or v<0 for v in (friendly_damage,confirmed_blocked_seconds)):
+            raise ValueError("invalid decision reward evidence")
+        reward=outcome if outcome and self._once("round",key) else 0.
+        for kind,event in (("plant",plant_event),("defuse",defuse_event)):
+            if event is not None and self._once(kind,(key,event)): reward+=.2
+        if illegal_event is not None and self._once("illegal",(key,illegal_event)): reward-=.1
+        return reward-.2*friendly_damage/100.-.01*confirmed_blocked_seconds

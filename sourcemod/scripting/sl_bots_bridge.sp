@@ -83,6 +83,20 @@ ConVar g_Get5GameStateCvar;
 bool g_PlayerFlashedAvailable;
 bool g_Open;
 
+#include <profiler>
+Profiler g_GoalFrameProfiler,g_GoalCmdProfiler,g_GoalLegacyProfiler;
+ConVar g_GoalPerfCvar;
+int g_GoalPerfTick=-1,g_GoalPerfSamples,g_GoalPerfFirstTick=-1,g_GoalPerfLastTick;
+int g_GoalPerfBins[1001],g_GoalPerfMiss,g_GoalPerfFallback,g_GoalPerfValid;
+int g_GoalPerfMaxMoveAge,g_GoalPerfMaxDecisionAge;
+float g_GoalPerfSum,g_GoalPerfMax,g_GoalPerfLegacySum,g_GoalPerfLegacyMax,g_GoalPerfTotalMax;
+int g_GoalPerfLegacyBins[1001],g_GoalPerfTotalBins[1001];
+bool g_GoalPerfHadWork;
+int g_ServerFrameBins[1001],g_ServerFrameSamples,g_ServerFrameLast=-1,g_ServerFrameFirst=-1;
+int g_ServerFrameMissing,g_ServerFrameUnavailable,g_ServerFrameResets,g_ServerFrameTick=-1;
+float g_ServerFrameMax,g_ServerFrameSum;
+#include <sl_bots_goal_executor>
+
 public Plugin myinfo = {
     name = "SL-Bots bridge",
     author = "SL-Bots",
@@ -91,7 +105,33 @@ public Plugin myinfo = {
     url = ""
 };
 
+public APLRes AskPluginLoad2(Handle myself, bool late, char[] error, int length) {
+    GoalExecutor_MarkOptional();
+    RegPluginLibrary("sl_bots_goal_bridge");
+    CreateNative("SLBotsGoal_IsManaged", NativeGoalIsManaged);
+    CreateNative("SLBotsGoal_ReadTelemetry", NativeGoalReadTelemetry);
+    return APLRes_Success;
+}
+
+public any NativeGoalIsManaged(Handle plugin, int parameters) {
+    int client=GetNativeCell(1);
+    if (client<=0 || client>MaxClients || !g_GoalEnabled || !g_Open || g_GoalRoundOver || !IsClientInGame(client)) return false;
+    int slot=FindBotSlot(client);
+    return slot>=0 && !g_BotPermanentFallback[slot] && GetActivePhase()>=0 && GoalExecutor_Ready() && SLBotsGoal_PeerReady();
+}
+
 public void OnPluginStart() {
+    g_GoalFrameProfiler=new Profiler(); g_GoalCmdProfiler=new Profiler(); g_GoalLegacyProfiler=new Profiler();
+    g_GoalPerfCvar=CreateConVar("sl_bots_goal_perf","0","Measure V4 bridge synchronous work only",FCVAR_PROTECTED,true,0.0,true,1.0);
+    RegServerCmd("sl_bots_goal_perf_reset",GoalPerf_Reset);
+    RegServerCmd("sl_bots_goal_perf_status",GoalPerf_Status);
+    g_GoalCaptureCvar=CreateConVar("sl_bots_goal_capture","0","Read-only V4 teacher observation capture",FCVAR_PROTECTED,true,0.0,true,1.0);
+    g_GoalModeCvar=CreateConVar("sl_bots_goal_mode","0","V4 test_only mode requires complete bundle readiness",FCVAR_PROTECTED,true,0.0,true,1.0);
+    HookConVarChange(g_GoalModeCvar,GoalModeChanged);
+    GoalPackage_Configure();
+    HookEvent("player_spawn",GoalPlayerSpawn,EventHookMode_Post);
+    HookEvent("bomb_planted",GoalBombFeedback,EventHookMode_Post);
+    HookEvent("bomb_defused",GoalBombFeedback,EventHookMode_Post);
     RegServerCmd("sl_bots_control_status", Command_ControlStatus);
     CreateConVar("sl_bots_instance_id", "", "Dedicated server instance suffix for SL-Bots IPC", FCVAR_PROTECTED);
     g_ControlPolicyGenerationCvar = CreateConVar(
@@ -124,13 +164,6 @@ public void OnPluginStart() {
     HookEvent("decoy_started", Event_Observation, EventHookMode_Post);
     HookEvent("player_footstep", Event_Observation, EventHookMode_Post);
     HookEvent("player_jump", Event_Observation, EventHookMode_Post);
-    HookEventEx("get5_going_live", Event_Get5GoingLive, EventHookMode_PostNoCopy);
-    HookEventEx("get5_live", Event_Get5Live, EventHookMode_PostNoCopy);
-    HookEventEx("get5_pause", Event_Get5Pause, EventHookMode_PostNoCopy);
-    HookEventEx("get5_resume", Event_Get5Resume, EventHookMode_PostNoCopy);
-    HookEventEx("get5_backup_restore", Event_Get5BackupRestore, EventHookMode_PostNoCopy);
-    HookEventEx("get5_map_end", Event_Get5MapEnd, EventHookMode_PostNoCopy);
-    HookEventEx("get5_series_end", Event_Get5SeriesEnd, EventHookMode_PostNoCopy);
     g_Get5Available = GetFeatureStatus(FeatureType_Native, "Get5_GetGameState") == FeatureStatus_Available;
     g_Get5MatchIdAvailable = GetFeatureStatus(FeatureType_Native, "Get5_GetMatchID") == FeatureStatus_Available;
     g_Get5MapNumberAvailable = GetFeatureStatus(FeatureType_Native, "Get5_GetMapNumber") == FeatureStatus_Available;
@@ -190,9 +223,10 @@ public void OnClientDisconnect(int client) {
 }
 
 public void OnPluginEnd() {
+    delete g_GoalFrameProfiler; delete g_GoalCmdProfiler; delete g_GoalLegacyProfiler;
     if (g_Open) {
         PublishControlEvent(SLBOTS_CONTROL_SERIES_END, GetGameTickCount(), g_RoundNumber);
-        SLBots_Close();
+        if (g_GoalEnabled) SLBotsGoal_Close(); else SLBots_Close();
         g_Open = false;
     }
 }
@@ -224,10 +258,11 @@ void OpenTransport() {
         FormatEx(g_IpcName, sizeof(g_IpcName), "SLBots_%s_%02d", mapName, numericInstanceId);
     }
     if (g_Open) {
-        SLBots_Close();
+        if (g_GoalEnabled) SLBotsGoal_Close(); else SLBots_Close();
         g_Open = false;
     }
-    g_Open = SLBots_Open(g_IpcName, g_Epoch, 64) > 0;
+    if (g_GoalEnabled) g_Open=GoalExecutor_Ready() && SLBotsGoal_Open(g_IpcName,g_Epoch,64,2,4,31)>0;
+    else g_Open = SLBots_Open(g_IpcName, g_Epoch, 64) > 0;
     if (!g_Open) {
         LogError("SL-Bots IPC open failed for %s", g_IpcName);
     }
@@ -236,19 +271,21 @@ void OpenTransport() {
 public void Event_RoundStart(Event event, const char[] name, bool dontBroadcast) {
     g_Epoch++;
     g_RoundNumber++;
-    g_ControlPaused = false;
     g_LastPublishedTick = -1;
     g_LastActionTick = -1;
     ResetRuntimeState();
     float position[3] = {0.0, 0.0, 0.0};
     RecordObservationEvent(9, 0, position);
-    if (g_Open && SLBots_SwitchEpoch(g_Epoch) < 0) {
+    if (g_Open && (g_GoalEnabled ? SLBotsGoal_SwitchEpoch(g_Epoch) : SLBots_SwitchEpoch(g_Epoch)) < 0) {
         OpenTransport();
     }
     PublishControlEvent(SLBOTS_CONTROL_ROUND_START, GetGameTickCount(), g_RoundNumber);
 }
 
 public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast) {
+    if (g_GoalEnabled) { g_GoalRoundOver=true; for (int client=1;client<=MaxClients;client++) {
+        if (GetFeatureStatus(FeatureType_Native,"BMControlled_Reset")==FeatureStatus_Available) BMControlled_Reset(client);
+    } }
     g_LastPublishedTick = -1;
     g_LastActionTick = -1;
     int winner = GetEventInt(event, "winner");
@@ -270,7 +307,8 @@ public void Event_RoundEnd(Event event, const char[] name, bool dontBroadcast) {
     }
 }
 
-public void Event_Get5GoingLive(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnGoingLive(Handle event) {
     if (!ValidateMR12Rules()) {
         g_RulesValid = false;
         PublishControlEvent(SLBOTS_CONTROL_FALLBACK, GetGameTickCount(), g_RoundNumber);
@@ -281,7 +319,19 @@ public void Event_Get5GoingLive(Event event, const char[] name, bool dontBroadca
     PublishControlEvent(SLBOTS_CONTROL_GOING_LIVE, GetGameTickCount(), g_RoundNumber);
 }
 
-public void Event_Get5Live(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnGameStateChanged(Handle event) {
+    // Get5 updates this cvar before emitting the forward and its native after.
+    if (g_Get5GameStateCvar==null) g_Get5GameStateCvar=FindConVar("get5_game_state");
+    if (g_Get5GameStateCvar==null) return;
+    int state=g_Get5GameStateCvar.IntValue;
+    if (state==SLBOTS_GET5_WARMUP) {
+        g_ControlPaused=false;
+        ResetControlEpoch();
+        g_RulesValid=false; // Revalidate after the match cfg has finished applying.
+        return;
+    }
+    if (state!=SLBOTS_GET5_LIVE) return;
     g_RulesValid = ValidateMR12Rules();
     if (g_RulesValid) {
         PublishControlEvent(SLBOTS_CONTROL_LIVE, GetGameTickCount(), g_RoundNumber);
@@ -290,32 +340,54 @@ public void Event_Get5Live(Event event, const char[] name, bool dontBroadcast) {
     }
 }
 
-public void Event_Get5Pause(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnPauseBegan(Handle event) {
+    Get5_OnMatchPaused(event);
+}
+
+void ResetControlEpoch() {
+    g_Epoch++;
+    g_LastPublishedTick=-1;
+    g_LastActionTick=-1;
+    ResetRuntimeState();
+    if (g_Open && (g_GoalEnabled ? SLBotsGoal_SwitchEpoch(g_Epoch) : SLBots_SwitchEpoch(g_Epoch))<0)
+        OpenTransport();
+}
+
+public void Get5_OnMatchPaused(Handle event) {
+    if (g_ControlPaused) return;
     g_ControlPaused = true;
+    ResetControlEpoch();
     PublishControlEvent(SLBOTS_CONTROL_PAUSE, GetGameTickCount(), g_RoundNumber);
 }
 
-public void Event_Get5Resume(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnMatchUnpaused(Handle event) {
+    if (!g_ControlPaused) return;
     g_ControlPaused = false;
+    ResetControlEpoch();
     PublishControlEvent(SLBOTS_CONTROL_RESUME, GetGameTickCount(), g_RoundNumber);
 }
 
-public void Event_Get5BackupRestore(Event event, const char[] name, bool dontBroadcast) {
-    g_Epoch++;
-    ResetRuntimeState();
-    if (g_Open && SLBots_SwitchEpoch(g_Epoch) < 0) {
-        OpenTransport();
-    }
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnBackupRestore(Handle event) {
+    ResetControlEpoch();
     PublishControlEvent(SLBOTS_CONTROL_BACKUP_RESTORE, GetGameTickCount(), g_RoundNumber);
 }
 
-public void Event_Get5MapEnd(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnMapResult(Handle event) {
     g_RulesValid = false;
+    ResetControlEpoch();
+    g_GoalRoundOver=true;
     PublishControlEvent(SLBOTS_CONTROL_MAP_END, GetGameTickCount(), g_RoundNumber);
 }
 
-public void Event_Get5SeriesEnd(Event event, const char[] name, bool dontBroadcast) {
+// Get5 global forwards pass a borrowed JSON handle as Param_Cell.
+public void Get5_OnSeriesResult(Handle event) {
     g_RulesValid = false;
+    ResetControlEpoch();
+    g_GoalRoundOver=true;
     PublishControlEvent(SLBOTS_CONTROL_SERIES_END, GetGameTickCount(), g_RoundNumber);
 }
 
@@ -346,6 +418,7 @@ bool ValidateCvar(const char[] name, int expected) {
 }
 
 void ResetRuntimeState() {
+    GoalExecutor_ResetAll();
     g_BotCount = 0;
     g_LastActionAckTick = -1;
     g_LastActionPacketReceivedTime = 0.0;
@@ -397,6 +470,7 @@ void ResetKnownClient(int client) {
     if (client < 1 || client > MaxClients) {
         return;
     }
+    GoalExecutor_ResetClient(client);
     g_ClientStateUserIds[client] = 0;
     g_ClientPermanentFallback[client] = false;
     for (int peer = 1; peer <= MaxClients; peer++) {
@@ -415,6 +489,20 @@ void ResetKnownClient(int client) {
 }
 
 public void OnGameFrame() {
+    bool measure=g_GoalPerfCvar!=null && g_GoalPerfCvar.BoolValue && g_GoalEnabled;
+    if (measure) { GoalPerf_SampleServer(); GoalPerf_Touch(); g_GoalFrameProfiler.Start(); }
+    BridgeGameFrame();
+    if (measure) { g_GoalFrameProfiler.Stop(); GoalPerf_Add(g_GoalFrameProfiler.Time); }
+}
+
+void BridgeGameFrame() {
+    if (g_GoalCaptureCvar!=null && g_GoalCaptureCvar.BoolValue) {
+        int captureTick=GetGameTickCount(),capturePhase=GetActivePhase();
+        if (capturePhase>=0) {
+            int capturePacket[SLBOTS_GOAL_OBSERVATION_PACKET_WORDS];
+            GoalBridge_BuildObservation(capturePacket,captureTick,capturePhase);
+        }
+    }
     if (!g_Open) {
         return;
     }
@@ -424,6 +512,20 @@ public void OnGameFrame() {
     }
     int serverTick = GetGameTickCount();
     if (serverTick == g_LastPublishedTick) {
+        return;
+    }
+    if (g_GoalEnabled) {
+        if (g_GoalRoundOver) return;
+        if (!GoalExecutor_Ready()) {
+            for (int slot=0;slot<g_BotCount;slot++) SetPermanentFallback(slot);
+            SLBotsGoal_Close(); g_Open=false; return;
+        }
+        int goalPacket[SLBOTS_GOAL_OBSERVATION_PACKET_WORDS];
+        GoalBridge_BuildObservation(goalPacket,serverTick,phase);
+        if (SLBotsGoal_PublishObservation(goalPacket)>0) {
+            g_LastPublishedTick=serverTick; g_ObservationSequence++;
+        }
+        GoalExecutor_Poll(serverTick);
         return;
     }
     int packet[SLBOTS_OBSERVATION_PACKET_WORDS];
@@ -460,6 +562,13 @@ public Action OnPlayerRunCmd(
     }
     if (g_BotPermanentFallback[slot]) {
         return Plugin_Continue;
+    }
+    if (g_GoalEnabled) {
+        bool measure=g_GoalPerfCvar!=null && g_GoalPerfCvar.BoolValue;
+        if (measure) { GoalPerf_Touch(); g_GoalCmdProfiler.Start(); }
+        Action result=GoalBridge_RunCmd(client,slot,buttons,impulse,vel,angles,weapon,subtype,mouse);
+        if (measure) { g_GoalCmdProfiler.Stop(); GoalPerf_Add(g_GoalCmdProfiler.Time); }
+        return result;
     }
     // Fake clients report tickcount=0 in OnPlayerRunCmd.  The missing-action
     // window must advance on the server tick or a silent worker can be
@@ -571,11 +680,15 @@ int GetActivePhase() {
         g_RulesValid = ValidateMR12Rules();
         return g_RulesValid ? 2 : -1;
     }
+    if (state == SLBOTS_GET5_WARMUP) {
+        bool previousValid=g_RulesValid;
+        g_RulesValid=ValidateMR12Rules();
+        if (g_RulesValid && !previousValid)
+            PublishControlEvent(SLBOTS_CONTROL_RULES_VALIDATED,GetGameTickCount(),g_RoundNumber);
+        return g_RulesValid ? 0 : -1;
+    }
     if (!g_RulesValid) {
         return -1;
-    }
-    if (state == SLBOTS_GET5_WARMUP) {
-        return 0;
     }
     if (state == SLBOTS_GET5_KNIFE) {
         return 1;
@@ -650,7 +763,9 @@ void BuildObservation(int packet[SLBOTS_OBSERVATION_PACKET_WORDS], int base, int
     SetPacketByte(packet, base + 39, EncodeSmokeOcclusion(client));
     SetPacketByte(packet, base + 40, 0);
     SetPacketByte(packet, base + 41, GetActiveWeaponId(client));
-    SetPacketByte(packet, base + 42, phase == 2 ? 1 : 0);
+    int stageFlags=phase==2 ? 1 : 0;
+    if (GameRules_GetProp("m_bFreezePeriod") || (GetEntityFlags(client)&FL_FROZEN)) stageFlags|=2;
+    SetPacketByte(packet, base + 42, stageFlags);
     SetPacketByte(packet, base + 43, 0);
     int currentTick = GetGameTickCount();
     int playerSlot = 0;
@@ -1397,6 +1512,8 @@ void SetPermanentFallback(int slot) {
     if (slot < 0 || slot >= SLBOTS_MAX_BOTS) {
         return;
     }
+    if (!g_BotPermanentFallback[slot] && g_GoalPerfCvar!=null && g_GoalPerfCvar.BoolValue && g_GoalEnabled)
+        g_GoalPerfFallback++;
     g_BotPermanentFallback[slot] = true;
     int client = g_BotClients[slot];
     if (client > 0 && client <= MaxClients && IsClientInGame(client)) {
@@ -1599,7 +1716,8 @@ void PublishControlEvent(int eventType, int serverTick, int roundNumber, int val
     SetPacketInt64(packet, 12, g_ControlSequence, 0);
     SetPacketInt32(packet, 20, g_Epoch);
     SetPacketInt32(packet, 24, serverTick);
-    SetPacketInt16(packet, 28, g_Get5Available ? Get5_GetGameState() : -1);
+    int state=g_Get5GameStateCvar!=null ? g_Get5GameStateCvar.IntValue : (g_Get5Available ? Get5_GetGameState() : -1);
+    SetPacketInt16(packet, 28, state);
     SetPacketInt16(packet, 30, g_Get5MapNumberAvailable ? Get5_GetMapNumber() : SLBOTS_MAP_ID_MIRAGE);
     SetPacketInt16(packet, 32, roundNumber);
     SetPacketInt16(packet, 34, GetTeamScore(CS_TEAM_CT));
@@ -1616,7 +1734,7 @@ void PublishControlEvent(int eventType, int serverTick, int roundNumber, int val
     }
     SetPacketInt64(packet, 50, matchHashLow, matchHashHigh);
     SetPacketInt32(packet, 58, ControlCrc32(packet, SLBOTS_CONTROL_EVENT_BYTES));
-    if (SLBots_PublishControl(packet) <= 0) {
+    if ((g_GoalEnabled ? SLBotsGoal_PublishControl(packet) : SLBots_PublishControl(packet)) <= 0) {
         LogError("SL-Bots control event publish failed: type=%d sequence=%d", eventType, g_ControlSequence);
     }
 }
@@ -1698,4 +1816,94 @@ int ControlCrc32(const int[] packet, int byteLength) {
         }
     }
     return crc ^ -1;
+}
+
+public any NativeGoalReadTelemetry(Handle plugin,int count) {
+    int client=GetNativeCell(1),commandTick=GetNativeCell(2),source=commandTick-1,index=source&1;
+    if (client<1 || client>MaxClients || !IsClientInGame(client) || !IsFakeClient(client) ||
+        commandTick!=GetGameTickCount() || g_GoalTelemetryTick[client][index]!=source ||
+        g_GoalTelemetryEpoch[client][index]!=g_Epoch ||
+        g_GoalTelemetryRow[client][index][64]!=GetClientUserId(client) ||
+        g_GoalTelemetryRow[client][index][65]!=g_GoalLifeId[client]) return false;
+    int metadata[16];
+    metadata[0]=g_Epoch; metadata[1]=source; metadata[2]=GetClientUserId(client);
+    metadata[3]=g_GoalLifeId[client]; metadata[4]=g_ControlPolicyGeneration;
+    metadata[5]=g_GoalTaskId[client]; metadata[6]=g_GoalExecutedTick[client]==commandTick ? commandTick : -1;
+    metadata[7]=commandTick; metadata[8]=g_GoalExecutedTick[client]==commandTick ? 1 :
+        (g_GoalEnabled && g_GoalLastCommandTick[client]==commandTick ? 3 : 2);
+    metadata[9]=metadata[8]==1 ? g_GoalOverrideMask[client] : 0;
+    metadata[10]=g_GoalTaskStartTick[client]; metadata[11]=g_GoalTaskStatus[client];
+    metadata[12]=g_GoalUtilityStage[client]; metadata[13]=g_GoalLastOperation[client];
+    metadata[14]=g_GoalOperationResult[client];
+    int request[32];
+    if (metadata[8]==1) for (int i=0;i<32;i++) request[i]=g_GoalRequest[client][commandTick&1][i];
+    SetNativeArray(3,g_GoalTelemetryRow[client][index],128); SetNativeArray(4,metadata,16);
+    SetNativeArray(5,request,32);
+    return true;
+}
+
+void GoalPerf_Touch() {
+    int tick=GetGameTickCount();
+    if (g_GoalPerfTick==tick) return;
+    if (g_GoalPerfHadWork) {
+        float added=g_GoalPerfSum-g_GoalPerfLegacySum;
+        if (added<0.0) added=0.0;
+        g_GoalPerfBins[ClampInt(RoundToCeil(added*100.0),0,1000)]++;
+        g_GoalPerfLegacyBins[ClampInt(RoundToCeil(g_GoalPerfLegacySum*100.0),0,1000)]++;
+        g_GoalPerfTotalBins[ClampInt(RoundToCeil(g_GoalPerfSum*100.0),0,1000)]++;
+        g_GoalPerfSamples++; g_GoalPerfLastTick=g_GoalPerfTick;
+        if (g_GoalPerfFirstTick<0) g_GoalPerfFirstTick=g_GoalPerfTick;
+        if (added>g_GoalPerfMax) g_GoalPerfMax=added;
+        if (g_GoalPerfSum>g_GoalPerfTotalMax) g_GoalPerfTotalMax=g_GoalPerfSum;
+        if (g_GoalPerfLegacySum>g_GoalPerfLegacyMax) g_GoalPerfLegacyMax=g_GoalPerfLegacySum;
+    }
+    g_GoalPerfTick=tick; g_GoalPerfSum=0.0; g_GoalPerfLegacySum=0.0; g_GoalPerfHadWork=false;
+}
+void GoalPerf_Add(float seconds) { g_GoalPerfSum+=seconds*1000.0; g_GoalPerfHadWork=true; }
+public Action GoalPerf_Reset(int args) {
+    for (int i=0;i<=1000;i++) { g_GoalPerfBins[i]=0; g_GoalPerfLegacyBins[i]=0; g_GoalPerfTotalBins[i]=0; }
+    g_GoalPerfSamples=0; g_GoalPerfFirstTick=-1; g_GoalPerfLastTick=0; g_GoalPerfTick=-1;
+    g_GoalPerfSum=0.0; g_GoalPerfMax=0.0; g_GoalPerfLegacySum=0.0;
+    g_GoalPerfLegacyMax=0.0; g_GoalPerfTotalMax=0.0; g_GoalPerfHadWork=false;
+    g_GoalPerfMiss=0; g_GoalPerfFallback=0; g_GoalPerfValid=0;
+    g_GoalPerfMaxMoveAge=0; g_GoalPerfMaxDecisionAge=0;
+    for (int i=0;i<=1000;i++) g_ServerFrameBins[i]=0;
+    g_ServerFrameSamples=0; g_ServerFrameLast=-1; g_ServerFrameFirst=-1; g_ServerFrameTick=-1;
+    g_ServerFrameMissing=0; g_ServerFrameUnavailable=0; g_ServerFrameResets=0;
+    g_ServerFrameMax=0.0; g_ServerFrameSum=0.0;
+    PrintToServer("goal synchronous profiler reset"); return Plugin_Handled;
+}
+float GoalPerf_P99(const int bins[1001],float maximum,int samples=-1) {
+    if (samples<0) samples=g_GoalPerfSamples;
+    int count=0,index=0,rank=RoundToCeil(float(samples)*0.99);
+    for (int i=0;i<=1000;i++) { count+=bins[i]; if (count>=rank) { index=i; break; } }
+    return index==1000 ? maximum : float(index)/100.0;
+}
+public Action GoalPerf_Status(int args) {
+    float p99=GoalPerf_P99(g_GoalPerfBins,g_GoalPerfMax);
+    float total=GoalPerf_P99(g_GoalPerfTotalBins,g_GoalPerfTotalMax);
+    float legacy=GoalPerf_P99(g_GoalPerfLegacyBins,g_GoalPerfLegacyMax);
+    PrintToServer("{\"scope\":\"bridge_sync_only\",\"epoch\":%d,\"generation\":%d,\"samples\":%d,\"first_tick\":%d,\"last_tick\":%d,\"new_sync_p99_ms\":%.6f,\"new_sync_max_ms\":%.6f,\"bridge_total_p99_ms\":%.6f,\"legacy_observation_p99_ms\":%.6f,\"incremental_excludes_legacy_observation\":true,\"deadline_miss\":%d,\"bridge_fallback\":%d,\"valid_commands\":%d,\"movement_source_max_age\":%d,\"decision_source_max_age\":%d,\"server_tick_processing_verified\":false}",
+        g_Epoch,g_ControlPolicyGeneration,g_GoalPerfSamples,g_GoalPerfFirstTick,g_GoalPerfLastTick,p99,g_GoalPerfMax,total,legacy,
+        g_GoalPerfMiss,g_GoalPerfFallback,g_GoalPerfValid,g_GoalPerfMaxMoveAge,g_GoalPerfMaxDecisionAge);
+    PrintToServer("{\"scope\":\"CEngine::Frame_previous\",\"samples\":%d,\"profile_first_frame\":%d,\"profile_last_frame\":%d,\"missing_frames\":%d,\"unavailable_ticks\":%d,\"counter_resets\":%d,\"p99_ms\":%.6f,\"max_ms\":%.6f,\"mean_ms\":%.6f,\"processing_scope_verified\":false}",
+        g_ServerFrameSamples,g_ServerFrameFirst,g_ServerFrameLast,g_ServerFrameMissing,g_ServerFrameUnavailable,g_ServerFrameResets,
+        GoalPerf_P99(g_ServerFrameBins,g_ServerFrameMax,g_ServerFrameSamples),g_ServerFrameMax,
+        g_ServerFrameSamples ? g_ServerFrameSum/float(g_ServerFrameSamples) : 0.0);
+    return Plugin_Handled;
+}
+
+void GoalPerf_SampleServer() {
+    int tick=GetGameTickCount(); if (tick==g_ServerFrameTick) return;
+    g_ServerFrameTick=tick;
+    float ms; int frame;
+    if (GetFeatureStatus(FeatureType_Native,"SLBotsGoal_ReadFrameTime")!=FeatureStatus_Available ||
+        !SLBotsGoal_ReadFrameTime(ms,frame)) { g_ServerFrameUnavailable++; return; }
+    if (frame==g_ServerFrameLast) return;
+    if (frame<g_ServerFrameLast) { g_ServerFrameResets++; g_ServerFrameLast=frame; return; }
+    if (g_ServerFrameLast>=0) g_ServerFrameMissing+=frame-g_ServerFrameLast-1;
+    if (g_ServerFrameFirst<0) g_ServerFrameFirst=frame;
+    g_ServerFrameLast=frame; g_ServerFrameSamples++; g_ServerFrameSum+=ms;
+    g_ServerFrameBins[ClampInt(RoundToCeil(ms*100.0),0,1000)]++;
+    if (ms>g_ServerFrameMax) g_ServerFrameMax=ms;
 }

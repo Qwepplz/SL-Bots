@@ -1,0 +1,29 @@
+version: 1
+state:
+  context: team_mode personal_mode t ct live planted early middle late elapsed time_left clock_known
+  self: health armor kit bomb smoke fire flash he rifle sniper pistol alive_count self_known inventory_known money money_known
+  allies: at_a at_b at_mid at_short at_ct at_t at_market at_ramp at_palace at_apps near_a near_b carrying supporting entry holding rotating ally_count allies_known roles_known
+  intel: seen heard shared enemy_a enemy_b enemy_mid enemy_short enemy_market enemy_age age_known enemy_count enemy_known seen_known heard_known shared_known enemy_fresh
+  objective: bomb_dropped bomb_carried bomb_a bomb_b bomb_unknown defusing planting c4_busy combat playback paused eligible
+  control: control_a control_b control_mid smoke_a smoke_b smoke_mid fire_a fire_b fire_mid control_known smoke_known fire_known
+  history: moving stalled prior_task held history_known prior_known held_known position_known
+candidate:
+  intent: keep release attack defend mid spread rotate retake save support hold utility
+  target: a b center flank entry cover carrier assist
+  timing: reachable eta remaining timing_known
+  effect: smoke fire flash he verified synchronized
+  continuity: current conflict
+default: {unit: flag, min: 0, max: 1, missing: 0, normalize: false}
+continuous:
+  elapsed: [seconds, 0, 180, clock_known]
+  time_left: [seconds, 0, 180, clock_known]
+  health: [hp, 0, 100, self_known]
+  armor: [points, 0, 100, self_known]
+  money: [dollars, 0, 16000, money_known]
+  alive_count: [players, 0, 5, allies_known]
+  ally_count: [players, 0, 5, allies_known]
+  enemy_count: [players, 0, 5, enemy_known]
+  enemy_age: [seconds, 0, 5, age_known]
+  held: [seconds, 0, 180, held_known]
+  eta: [seconds, 0, 180, timing_known]
+  remaining: [seconds, 0, 180, timing_known]
