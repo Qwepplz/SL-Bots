@@ -196,8 +196,9 @@ def write_raw_ticks(
         ],
         schema=schema,
     )
+    options = pa.ipc.IpcWriteOptions(compression=pa.Codec("zstd", compression_level=3))
     with pa.OSFile(str(output_path), "wb") as sink:
-        with pa.ipc.new_file(sink, schema) as writer:
+        with pa.ipc.new_file(sink, schema, options=options) as writer:
             writer.write_table(table)
     return output_path
 

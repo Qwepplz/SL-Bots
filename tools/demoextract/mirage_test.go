@@ -1,6 +1,32 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestArrowSinkUsesZstd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ticks.arrow")
+	sink, err := newArrowSink(path, "test_only", allowedMapName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.append(rawFrame{players: []map[string]any{{"name": "bot"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte{0x28, 0xb5, 0x2f, 0xfd}) {
+		t.Fatal("missing Zstandard frame in Arrow IPC file")
+	}
+}
 
 func TestProjectileEntityReuse(t *testing.T) {
 	lives := make(lifetimes)

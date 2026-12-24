@@ -45,10 +45,10 @@ for (const team of roster) {
 }
 const config = {
   matchid, num_maps: 1, players_per_team: 5, skip_veto: true,
-  maplist: ['de_mirage'], map_sides: ['team1_t'], side_type: 'never_knife',
+  maplist: ['de_mirage'], map_sides: [`team1_${teamA.gameSide}`], side_type: 'never_knife',
   team1: { name: teamA.name, logo: teamA.logo, players: {} },
   team2: { name: teamB.name, logo: teamB.logo, players: {} },
-  cvars: { mp_maxrounds: '24', mp_overtime_enable: '1' }
+  cvars: { mp_maxrounds: '24', mp_friendlyfire: '0', mp_match_can_clinch: '1', mp_overtime_enable: '1' }
 };
 for (const [file, value] of [['ordinary.json', roster], ['match.json', config], ['ordinary.cfg', commands]]) {
   await writeFile(join(inputs, file), (file.endsWith('.cfg') ? value.join('\n') : JSON.stringify(value, null, 2)) + '\n', {flag:'wx'});

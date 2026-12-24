@@ -68,7 +68,7 @@ func newArrowSink(output, purpose, mapName string) (*arrowSink, error) {
 		return nil, fmt.Errorf("create output: %w", err)
 	}
 	schema := rawSchemaV1(purpose, mapName)
-	writer, err := ipc.NewFileWriter(file, ipc.WithSchema(schema))
+	writer, err := ipc.NewFileWriter(file, ipc.WithSchema(schema), ipc.WithZstd())
 	if err != nil {
 		file.Close()
 		return nil, fmt.Errorf("create Arrow writer: %w", err)
