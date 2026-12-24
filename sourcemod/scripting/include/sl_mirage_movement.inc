@@ -8,12 +8,23 @@ int mvRows[56];
 
 void MV_Dense(const float[] x, float[] y, int base, int n, int m, bool relu)
 {
-    int pos = base, bias = base+n*m;
+    int active[120], count;
+    for (int j = 0; j < n; j++)
+    {
+        if (x[j] == 0.0) continue;
+        active[count++] = j;
+    }
+    int bias = base+n*m;
     for (int i = 0; i < m; i++)
     {
         float value = mvW[bias+i];
-        for (int j = 0; j < n; j++) value += x[j]*mvW[pos++];
+        for (int k = 0; k < count; k++)
+        {
+            int j = active[k];
+            value += x[j]*mvW[base+j];
+        }
         y[i] = relu && value < 0.0 ? 0.0 : value;
+        base += n;
     }
 }
 
@@ -302,7 +313,7 @@ bool MV_Try(int client, int tick)
     BotMoveTo(client, goal, FASTEST_ROUTE);
     mvIssuing[client] = false;
     float cost = GetEngineTime()-start;
-    mdSlowMove[client] = cost > 0.001;
+    mdSlowMove[client] = cost > 0.002;
     if (mdMeasure) mdDispatch = cost;
     mdCount++;
     return true;

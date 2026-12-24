@@ -15,7 +15,7 @@ int MV_Slot(int tick, int age)
 
 bool MV_OverBudget(int tick, float elapsed)
 {
-    bool over = elapsed > 0.003;
+    bool over = elapsed > 0.004;
     if (over && mvLastOver) mvReducedUntil = tick + 128;
     mvLastOver = over;
     return over;
