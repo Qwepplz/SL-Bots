@@ -9,7 +9,7 @@ import pyarrow.ipc as ipc
 
 from ..demo_pipeline import demo_match_group, read_demo_header, revoked_demo
 from .contract import local, read, save
-from .manifest import verified_split
+from .manifest import archived_demo, verified_split
 from .map_index import sha
 
 
@@ -92,6 +92,11 @@ def extract_match(run, baseline, match, *, replay=False):
         staged.mkdir()
         arrow, events = staged / "ticks.arrow", staged / "events.jsonl"
         paths = [source / match["path"], arrow, events]
+        archive = None if replay else baseline.get("source_archives", {}).get(key)
+        if archive:
+            paths[0] = Path(temp) / "input.dem"
+            with paths[0].open("xb") as output:
+                archived_demo(source.resolve(), archive, match["path"], key, output)
         if os.name != "nt" and binary.suffix.lower() == ".exe":
             paths = [subprocess.check_output(["wslpath", "-w", p], text=True).strip() for p in paths]
         subprocess.run([binary, "-input", paths[0], "-output", paths[1], "-purpose", "test_only",

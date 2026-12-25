@@ -1,5 +1,10 @@
+import hashlib
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import asdict, dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 
 from ..demo_pipeline import demo_match_group, discover_demo_headers, revoked_demo
 from .contract import digest, local, read, save
@@ -46,6 +51,29 @@ def read_split(run):
     return split
 
 
+def archived_demo(root, archive, member, expected, output=None):
+    path = (root / archive).resolve()
+    entry = PurePosixPath(member)
+    if (not path.is_relative_to(root) or not path.is_file() or path.suffix.lower() != ".rar"
+            or entry.is_absolute() or entry.suffix.lower() != ".dem" or ".." in entry.parts
+            or any(c in member for c in "*?:\\") or member.startswith(("-", "@"))):
+        raise ValueError(f"invalid archive or member: {member}")
+    exe = shutil.which("unrar") or local("C:/Program Files/WinRAR/UnRAR.exe")
+    windows = str(exe).lower().endswith(".exe")
+    filename = str(path)
+    if windows and os.name != "nt":
+        filename = subprocess.check_output(["wslpath", "-w", path], text=True).strip()
+    name = str(PureWindowsPath(entry)) if windows else str(entry)
+    digest = hashlib.sha256()
+    with subprocess.Popen([exe, "p", "-inul", "-p-", filename, name], stdout=subprocess.PIPE) as proc:
+        for chunk in iter(lambda: proc.stdout.read(1024 * 1024), b""):
+            digest.update(chunk)
+            if output is not None:
+                output.write(chunk)
+        if proc.wait() or digest.hexdigest() != expected:
+            raise ValueError(f"archived demo missing or changed: {member}")
+
+
 def verified_split(run, baseline=None):
     if baseline is None:
         baseline = read(run / "inputs/baseline.json")
@@ -55,6 +83,10 @@ def verified_split(run, baseline=None):
     root = local(baseline["demo_root"]).resolve()
     for name in ("train", "validation", "test"):
         for row in split[name]:
+            archive = baseline.get("source_archives", {}).get(row["match_sha"])
+            if archive:
+                archived_demo(root, archive, row["path"], row["match_sha"])
+                continue
             path = (root / row["path"]).resolve()
             if (not path.is_relative_to(root) or path.suffix.lower() != ".dem"
                     or not path.is_file() or sha(path) != row["match_sha"]):
@@ -123,6 +155,14 @@ def generate(run, baseline, previous_run=None):
         old = read_split(previous_run)
         parts = [old[name] for name in ("train", "validation", "test")]
         prior = SplitManifest(*(tuple(MatchRef(**r) for r in p) for p in parts), (), old["sha"])
+        archived = baseline.get("source_archives", {})
+        seen = {m.match_sha for m in matches}
+        for part in parts:
+            for row in part:
+                key = row["match_sha"]
+                if key in archived and key not in seen:
+                    archived_demo(root, archived[key], row["path"], key)
+                    matches.append(MatchRef(**row))
     split = make_split(matches, prior)
     save(run / "inputs/split.json", asdict(split))
     for name in ("train", "validation", "test"):
